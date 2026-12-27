@@ -1,0 +1,329 @@
+
+
+
+wewwssawaF123
+https://eloyzaemgkwbptwfdvbv.supabase.co
+sb_publishable_Rs9_oL8xlInrDW1dOcecQQ_PB6dR2T0
+
+
+
+
+
+
+
+-- ============================================================================
+-- BINGO ARENA — FULL SUPABASE SETUP SCRIPT
+-- ============================================================================
+
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+-- ============================================================================
+-- 1. TABLES
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS public.bingo_users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  telegram_id text UNIQUE,
+  username text NOT NULL,
+  unique_id text UNIQUE NOT NULL,
+  referred_by text,
+  referral_bonus_paid boolean NOT NULL DEFAULT false,
+  referral_reward_claimed boolean NOT NULL DEFAULT false,
+  games_played integer NOT NULL DEFAULT 0 CHECK (games_played >= 0),
+  total_bet_amount bigint NOT NULL DEFAULT 0 CHECK (total_bet_amount >= 0),
+  balance bigint NOT NULL DEFAULT 70 CHECK (balance >= 0),
+  is_active_user boolean NOT NULL DEFAULT false,
+  active_games_24h integer NOT NULL DEFAULT 0 CHECK (active_games_24h >= 0),
+  recent_game_timestamps jsonb NOT NULL DEFAULT '[]'::jsonb,
+  password_hash text NOT NULL DEFAULT '',
+  device_id text,
+  suspended boolean NOT NULL DEFAULT false,
+  transactions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  applied_request_ids jsonb NOT NULL DEFAULT '[]'::jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.bingo_wallet_requests (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  username text NOT NULL,
+  unique_id text,
+  request_type text NOT NULL CHECK (request_type IN ('deposit', 'withdraw')),
+  amount bigint NOT NULL CHECK (amount > 0),
+  note text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'rejected')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  reviewed_at timestamptz
+);
+
+CREATE TABLE IF NOT EXISTS public.bingo_games (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  game_number bigint NOT NULL,
+  drawn_numbers jsonb NOT NULL DEFAULT '[]'::jsonb,
+  winner_type text NOT NULL DEFAULT 'none',
+  winner_card integer,
+  total_pool bigint NOT NULL DEFAULT 0,
+  prize bigint NOT NULL DEFAULT 0,
+  house_cut bigint NOT NULL DEFAULT 0,
+  winner_username text,
+  winner_id text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.bingo_round_cards (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  game_number bigint NOT NULL,
+  player_id text NOT NULL,
+  username text NOT NULL DEFAULT '',
+  selected_cards jsonb NOT NULL DEFAULT '[]'::jsonb,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (game_number, player_id)
+);
+
+CREATE TABLE IF NOT EXISTS public.bingo_settings (
+  id integer PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  countdown integer NOT NULL DEFAULT 45,
+  draw_interval integer NOT NULL DEFAULT 2000,
+  bet integer NOT NULL DEFAULT 10,
+  other_player_bet integer NOT NULL DEFAULT 10,
+  winner_percent integer NOT NULL DEFAULT 80,
+  min_withdraw_amount integer NOT NULL DEFAULT 200,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.bingo_settings (
+  id, countdown, draw_interval, bet, other_player_bet, winner_percent, min_withdraw_amount
+)
+VALUES (1, 45, 2000, 10, 10, 80, 200)
+ON CONFLICT (id) DO NOTHING;
+
+-- ============================================================================
+-- 2. INDEXES
+-- ============================================================================
+CREATE INDEX IF NOT EXISTS idx_bingo_users_unique_id
+  ON public.bingo_users (unique_id);
+
+CREATE INDEX IF NOT EXISTS idx_bingo_users_referred_by
+  ON public.bingo_users (referred_by);
+
+CREATE INDEX IF NOT EXISTS idx_bingo_wallet_requests_username
+  ON public.bingo_wallet_requests (lower(username));
+
+CREATE INDEX IF NOT EXISTS idx_bingo_wallet_requests_status
+  ON public.bingo_wallet_requests (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bingo_games_game_number
+  ON public.bingo_games (game_number DESC);
+
+CREATE INDEX IF NOT EXISTS idx_bingo_round_cards_game_number
+  ON public.bingo_round_cards (game_number);
+
+-- ============================================================================
+-- 3. AUTO-UPDATE updated_at TRIGGER FUNCTION & TRIGGERS
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.set_updated_at()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  NEW.updated_at = now();
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_bingo_users_updated_at ON public.bingo_users;
+CREATE TRIGGER trg_bingo_users_updated_at
+  BEFORE UPDATE ON public.bingo_users
+  FOR EACH ROW
+  EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_bingo_round_cards_updated_at ON public.bingo_round_cards;
+CREATE TRIGGER trg_bingo_round_cards_updated_at
+  BEFORE UPDATE ON public.bingo_round_cards
+  FOR EACH ROW
+  EXECUTE FUNCTION public.set_updated_at();
+
+DROP TRIGGER IF EXISTS trg_bingo_settings_updated_at ON public.bingo_settings;
+CREATE TRIGGER trg_bingo_settings_updated_at
+  BEFORE UPDATE ON public.bingo_settings
+  FOR EACH ROW
+  EXECUTE FUNCTION public.set_updated_at();
+
+-- ============================================================================
+-- 4. APPLY APPROVED WALLET REQUEST ONCE IN POSTGRES
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.apply_approved_wallet_request()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  req_id_text text := NEW.id::text;
+  delta bigint;
+  tx_type text;
+  tx_desc text;
+BEGIN
+  IF NEW.status = 'approved' AND (OLD.status IS DISTINCT FROM 'approved') THEN
+    IF NEW.request_type = 'deposit' THEN
+      delta := NEW.amount;
+      tx_type := 'DEPOSIT APPROVED';
+      tx_desc := CASE WHEN NEW.note <> '' THEN 'Ref: ' || NEW.note ELSE 'Deposit approved' END;
+    ELSIF NEW.request_type = 'withdraw' THEN
+      delta := -NEW.amount;
+      tx_type := 'WITHDRAW APPROVED';
+      tx_desc := CASE WHEN NEW.note <> '' THEN 'Ref: ' || NEW.note ELSE 'Withdrawal approved' END;
+    ELSE
+      RETURN NEW;
+    END IF;
+
+    UPDATE public.bingo_users u
+    SET
+      balance = GREATEST(0, COALESCE(u.balance, 0) + delta),
+      applied_request_ids = CASE
+        WHEN COALESCE(u.applied_request_ids, '[]'::jsonb) @> to_jsonb(req_id_text)
+          THEN COALESCE(u.applied_request_ids, '[]'::jsonb)
+        ELSE COALESCE(u.applied_request_ids, '[]'::jsonb) || to_jsonb(req_id_text)
+      END,
+      transactions = jsonb_build_array(
+        jsonb_build_object(
+          'type', tx_type,
+          'amount', delta,
+          'description', tx_desc,
+          'date', now()
+        )
+      ) || COALESCE(u.transactions, '[]'::jsonb)
+    WHERE (
+        (NEW.unique_id IS NOT NULL AND NEW.unique_id <> '' AND upper(u.unique_id) = upper(NEW.unique_id))
+        OR lower(u.username) = lower(NEW.username)
+      )
+      AND NOT (COALESCE(u.applied_request_ids, '[]'::jsonb) @> to_jsonb(req_id_text));
+
+    NEW.reviewed_at := COALESCE(NEW.reviewed_at, now());
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_apply_approved_wallet_request ON public.bingo_wallet_requests;
+CREATE TRIGGER trg_apply_approved_wallet_request
+  BEFORE UPDATE ON public.bingo_wallet_requests
+  FOR EACH ROW
+  EXECUTE FUNCTION public.apply_approved_wallet_request();
+
+-- ============================================================================
+-- 5. SCHEMA GRANTS & ROW LEVEL SECURITY (RLS) POLICIES
+-- ============================================================================
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.bingo_users TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.bingo_wallet_requests TO anon, authenticated;
+GRANT SELECT, INSERT ON TABLE public.bingo_games TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.bingo_round_cards TO anon, authenticated;
+GRANT SELECT ON TABLE public.bingo_settings TO anon, authenticated;
+
+ALTER TABLE public.bingo_users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bingo_wallet_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bingo_games ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bingo_round_cards ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.bingo_settings ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Allow read bingo_settings" ON public.bingo_settings;
+CREATE POLICY "Allow read bingo_settings"
+  ON public.bingo_settings FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow read bingo_users" ON public.bingo_users;
+CREATE POLICY "Allow read bingo_users"
+  ON public.bingo_users FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow insert bingo_users" ON public.bingo_users;
+CREATE POLICY "Allow insert bingo_users"
+  ON public.bingo_users FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow update bingo_users" ON public.bingo_users;
+CREATE POLICY "Allow update bingo_users"
+  ON public.bingo_users FOR UPDATE
+  TO anon, authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow delete bingo_users" ON public.bingo_users;
+CREATE POLICY "Allow delete bingo_users"
+  ON public.bingo_users FOR DELETE
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow read bingo_wallet_requests" ON public.bingo_wallet_requests;
+CREATE POLICY "Allow read bingo_wallet_requests"
+  ON public.bingo_wallet_requests FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow insert bingo_wallet_requests" ON public.bingo_wallet_requests;
+CREATE POLICY "Allow insert bingo_wallet_requests"
+  ON public.bingo_wallet_requests FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow update bingo_wallet_requests" ON public.bingo_wallet_requests;
+CREATE POLICY "Allow update bingo_wallet_requests"
+  ON public.bingo_wallet_requests FOR UPDATE
+  TO anon, authenticated
+  USING (true)
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow delete bingo_wallet_requests" ON public.bingo_wallet_requests;
+CREATE POLICY "Allow delete bingo_wallet_requests"
+  ON public.bingo_wallet_requests FOR DELETE
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow read bingo_games" ON public.bingo_games;
+CREATE POLICY "Allow read bingo_games"
+  ON public.bingo_games FOR SELECT
+  TO anon, authenticated
+  USING (true);
+
+DROP POLICY IF EXISTS "Allow insert bingo_games" ON public.bingo_games;
+CREATE POLICY "Allow insert bingo_games"
+  ON public.bingo_games FOR INSERT
+  TO anon, authenticated
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "Allow all bingo_round_cards" ON public.bingo_round_cards;
+CREATE POLICY "Allow all bingo_round_cards"
+  ON public.bingo_round_cards FOR ALL
+  TO anon, authenticated
+  USING (true)
+  WITH CHECK (true);
+
+-- ============================================================================
+-- 6. REALTIME PUBLICATION
+-- ============================================================================
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND tablename = 'bingo_round_cards'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.bingo_round_cards;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND tablename = 'bingo_games'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.bingo_games;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_publication_tables
+    WHERE pubname = 'supabase_realtime' AND tablename = 'bingo_wallet_requests'
+  ) THEN
+    ALTER PUBLICATION supabase_realtime ADD TABLE public.bingo_wallet_requests;
+  END IF;
+END
+$$;
